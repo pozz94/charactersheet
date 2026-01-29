@@ -1,0 +1,153 @@
+// lib/stores/characterStore.js
+import { writable } from 'svelte/store';
+import { characterDefaults } from '../data/characterSheet';
+import { calculateModifier, formatModifier, SKILL_ABILITIES } from '../utils/dndUtils';
+import { deepMerge } from '../utils/deepMerge';
+
+const STORAGE_KEY = 'dnd-characters';
+
+function slugify(name) {
+	return name.toLowerCase()
+		.replace(/[^a-z0-9]+/g, '-')
+		.replace(/(^-|-$)/g, '');
+}
+
+function calculateStats(character) {
+	const newChar = JSON.parse(JSON.stringify(character));
+	const proficiencyBonus = parseInt(newChar.attributes?.proficiencyBonus) || 0;
+
+	if (!newChar.attributes) newChar.attributes = {};
+	if (!newChar.attributes.scores) newChar.attributes.scores = {};
+	if (!newChar.attributes.savingThrows) newChar.attributes.savingThrows = {};
+	if (!newChar.attributes.skills) newChar.attributes.skills = {};
+	if (!newChar.combat) newChar.combat = {};
+
+	// Calculate ability modifiers and saving throws
+	Object.keys(characterDefaults.attributes.scores).forEach(ability => {
+		if (!newChar.attributes.scores[ability]) {
+			newChar.attributes.scores[ability] = { score: '10', modifier: '+0' };
+		}
+
+		const score = newChar.attributes.scores[ability].score;
+		const mod = calculateModifier(score);
+		newChar.attributes.scores[ability].modifier = formatModifier(mod);
+
+		if (!newChar.attributes.savingThrows[ability]) {
+			newChar.attributes.savingThrows[ability] = { value: '+0', proficient: false };
+		}
+
+		const saveThrowMod = mod + (newChar.attributes.savingThrows[ability].proficient ? proficiencyBonus : 0);
+		newChar.attributes.savingThrows[ability].value = formatModifier(saveThrowMod);
+	});
+
+	// Calculate skill bonuses with expertise
+	Object.keys(SKILL_ABILITIES).forEach(skill => {
+		if (!newChar.attributes.skills[skill]) {
+			newChar.attributes.skills[skill] = { value: '+0', proficient: false, expertise: false };
+		}
+
+		const ability = SKILL_ABILITIES[skill];
+		const abilityMod = calculateModifier(newChar.attributes.scores[ability].score);
+		const profBonus = proficiencyBonus * (newChar.attributes.skills[skill].expertise ? 2 :
+			newChar.attributes.skills[skill].proficient ? 1 : 0);
+		const skillMod = abilityMod + profBonus;
+		newChar.attributes.skills[skill].value = formatModifier(skillMod);
+	});
+
+	// Calculate passive perception (now including expertise)
+	const wisdomMod = calculateModifier(newChar.attributes.scores.wisdom.score);
+	const perceptionSkill = newChar.attributes.skills.perception;
+	const perceptionBonus = proficiencyBonus * (perceptionSkill.expertise ? 2 :
+		perceptionSkill.proficient ? 1 : 0);
+	const passivePerception = 10 + wisdomMod + perceptionBonus;
+	newChar.attributes.passivePerception = passivePerception.toString();
+
+	// Calculate initiative (based on dexterity)
+	const dexMod = calculateModifier(newChar.attributes.scores.dexterity.score);
+	newChar.combat.initiative = formatModifier(dexMod);
+
+	return newChar;
+}
+
+function createCharacterStore() {
+	const storedCharacters = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+	console.log(storedCharacters)
+	const { subscribe, set, update } = writable({ characters: storedCharacters });
+
+	return {
+		subscribe,
+		addCharacter: (name) => {
+			const slug = slugify(name);
+			update(state => {
+				if (state.characters[slug]) {
+					throw new Error('Character with this name already exists');
+				}
+				const newCharacter = {
+					...characterDefaults,
+					header: { ...characterDefaults.header, name },
+					slug
+				};
+				const calculatedCharacter = calculateStats(newCharacter);
+				const newState = {
+					characters: {
+						...state.characters,
+						[slug]: calculatedCharacter
+					}
+				};
+				localStorage.setItem(STORAGE_KEY, JSON.stringify(newState.characters));
+				return newState;
+			});
+			return slug;
+		},
+		updateCharacter: (oldSlug, partialData) => {
+			let updatedCharacter;
+			update(state => {
+				const character = state.characters[oldSlug];
+				if (!character) return state;
+
+				// Handle name/slug changes
+				const newName = partialData.header?.name;
+				if (newName && newName !== character.header.name) {
+					const newSlug = slugify(newName);
+					if (newSlug !== oldSlug && state.characters[newSlug]) {
+						throw new Error('Character with this name already exists');
+					}
+
+					const { [oldSlug]: _, ...otherCharacters } = state.characters;
+					const mergedCharacter = deepMerge(character, { ...partialData, slug: newSlug });
+					updatedCharacter = calculateStats(mergedCharacter);
+
+					const newState = {
+						characters: {
+							...otherCharacters,
+							[newSlug]: updatedCharacter
+						}
+					};
+					localStorage.setItem(STORAGE_KEY, JSON.stringify(newState.characters));
+					return newState;
+				}
+
+				// Regular update without slug change
+				const mergedCharacter = deepMerge(character, partialData);
+				updatedCharacter = calculateStats(mergedCharacter);
+				const newState = {
+					characters: {
+						...state.characters,
+						[oldSlug]: updatedCharacter
+					}
+				};
+				localStorage.setItem(STORAGE_KEY, JSON.stringify(newState.characters));
+				return newState;
+			});
+			return updatedCharacter;
+		},
+		deleteCharacter: (slug) => update(state => {
+			const { [slug]: removed, ...remaining } = state.characters;
+			const newState = { characters: remaining };
+			localStorage.setItem(STORAGE_KEY, JSON.stringify(newState.characters));
+			return newState;
+		})
+	};
+}
+
+export const characterStore = createCharacterStore();
